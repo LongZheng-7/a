@@ -1,82 +1,185 @@
-import numpy as np
-import cv2
-import tifffile as tiff
+%% chahzi_zstack.m
+% 给定 (x, y) 和一个深度范围，输出该范围内每 0.05 m 一张的重构光斑（PSF）。
+%
+% 插值逻辑与 chahzi .m 的 predict_psf 完全一致:
+%   面内 16 点 tricube 加权局部线性（3x3 加权最小二乘取截距）
+%   + 纵向 num_planes 层二次拟合。
+%
+% 唯一的结构改动（结果不变、但快 nz 倍）:
+%   每个平面在 (x,y) 的 score 只跟平面有关、跟 z 无关,
+%   所以对"所有平面"先算一次, 再对每个 z 只做纵向二次拟合。
+%   原写法是每个 z 都把 4 个平面重算一遍（151 个 z -> 604 次 knnsearch）。
+%
+% 直接改 query_xy / z_start / z_end / dz 即可。
 
-def brightness_difference_16bit(gt, pred, win_size=11):
-    """
-    计算两张 16位 灰度图的亮度差异
-    gt:   真值灰度图 (uint16, 0~65535)
-    pred: 重建灰度图 (uint16, 0~65535)
-    """
-    # 确保数据类型为 float64 以防计算溢出，且尺寸一致
-    assert gt.shape == pred.shape, "两张图尺寸必须一致"
-    gt_f = gt.astype(np.float64)
-    pred_f = pred.astype(np.float64)
+clear; clc;
 
-    # ---------- 1. 全局平均亮度差 (bias) ----------
-    mean_gt = gt_f.mean()
-    mean_pred = pred_f.mean()
-    bias = mean_pred - mean_gt          # 正: pred 偏亮; 负: pred 偏暗
+%% ==================== 配置 ====================
+model_file = 'D:\0915标定(100帧平均)\pca_3d\pca3d_model.mat';
 
-    # ---------- 2. 平均绝对亮度差 ----------
-    mae = np.abs(pred_f - gt_f).mean()
+query_xy   = [2748, 1836];      % 查询横向位置 [x y]
+z_start    = 1.5;               % 深度范围起点 (m)
+z_end      = 9.0;               % 深度范围终点 (m)
+dz         = 0.05;              % 间隔 (m)
+num_planes = 4;                 % 纵向参与拟合的层数
+Knn        = 16;                % 面内近邻数
+z_extrap   = 'quad';            % 'quad'=与 predict_psf 一致(始终二次) | 'linear'=超范围改线性
 
-    # ---------- 3. SSIM 全局亮度分量 l ----------
-    # 注意：16位图的最大值是 65535，所以 L=65535
-    L = 65535
-    C1 = (0.01 * L) ** 2
-    l_global = (2 * mean_gt * mean_pred + C1) / (mean_gt**2 + mean_pred**2 + C1)
+show_montage = true;            % 是否画一张多深度拼图
+save_file    = '';              % 非空则把结果存成 .mat（例如 'D:\...\psf_stack.mat'）
 
-    # ---------- 4. SSIM 局部亮度分量图 ----------
-    # 滤波需要 float32 或 float64
-    mu_x = cv2.GaussianBlur(gt_f, (win_size, win_size), 1.5)
-    mu_y = cv2.GaussianBlur(pred_f, (win_size, win_size), 1.5)
-    l_map = (2 * mu_x * mu_y + C1) / (mu_x**2 + mu_y**2 + C1)
-    l_mean = l_map.mean()
-    l_min = l_map.min()
+%% ==================== 载入模型 ====================
+S = load(model_file);  model = S.model;
+zp  = double([model.planes.z]);
+npl = numel(zp);
+psz = model.patch_size;
 
-    return {
-        "mean_gt": mean_gt,
-        "mean_pred": mean_pred,
-        "bias": bias,
-        "mae": mae,
-        "l_global": l_global,
-        "l_mean": l_mean,
-        "l_min": l_min,
-        "l_map": l_map,
-    }
+z_list = (z_start:dz:z_end)';
+nz     = numel(z_list);
 
-# ===== 读取 16 位 TIFF 图片 =====
-gt_path = r"D:\...\label_291.tiff"   # 你的路径
-pred_path = r"D:\...\pred_291.tiff"   # 你的路径
+fprintf('模型: %d 个平面 (z %.3f–%.3f), P=%d, patch=%dx%d\n', ...
+    npl, min(zp), max(zp), model.P, psz, psz);
+fprintf('输出: %d 个深度, %.2f–%.2f m, 步长 %.3f m\n', nz, z_start, z_end, dz);
 
-# 使用 tifffile 读取，完美支持 16 位和中文路径
-gt = tiff.imread(gt_path)
-pred = tiff.imread(pred_path)
+if z_start < min(zp) || z_end > max(zp)
+    fprintf(2, '警告: 查询范围超出标定范围 %.2f–%.2f m，超出部分是外插。\n', min(zp), max(zp));
+end
 
-# 确保是单通道（有些 tiff 读出可能带多余通道）
-if gt.ndim == 3: gt = gt[:, :, 0]
-if pred.ndim == 3: pred = pred[:, :, 0]
+%% ==================== 第一步：每个平面在 (x,y) 的 score（与 z 无关）====================
+x = double(query_xy(1));
+y = double(query_xy(2));
 
-print("读取成功! GT形状:", gt.shape, "数据类型:", gt.dtype)
+Splane = nan(npl, model.P);
+good   = false(npl, 1);
+tic;
+for k = 1:npl
+    [sk, ok] = plane_score_at(model.planes(k), x, y, Knn);
+    if ok
+        Splane(k, :) = sk;
+        good(k) = true;
+    end
+end
+fprintf('每平面插值: %d 个平面, 用时 %.3f s（原写法需 %d 次）\n', ...
+    npl, toc, nz * min(num_planes, npl));
 
-# ===== 计算结果 =====
-res = brightness_difference_16bit(gt, pred)
+if sum(good) < 2
+    error('可用平面少于 2 个，无法纵向拟合');
+end
 
-print(f"GT均值        = {res['mean_gt']:.2f}")
-print(f"Pred均值      = {res['mean_pred']:.2f}")
-print(f"亮度偏差bias  = {res['bias']:+.2f}  (正=pred偏亮)")
-print(f"平均绝对差    = {res['mae']:.2f}")
-print(f"全局亮度相似  = {res['l_global']:.4f}")
-print(f"局部亮度均值  = {res['l_mean']:.4f}, 最小 = {res['l_min']:.4f}")
+%% ==================== 第二步：逐深度做纵向二次拟合 + 重构 ====================
+psf_stack = zeros(psz, psz, nz, 'single');
+meta = struct('z', z_list, 'extrap', false(nz,1), 'nplanes', zeros(nz,1), ...
+              'gamax', zeros(nz,1), 'ok', false(nz,1));
 
-# ===== 可视化（需转成 8位 才能保存为 jpg/png） =====
-# 1. 局部亮度相似度图 (l_map 本来就是 0~1)
-l_vis = (res['l_map'] * 255).clip(0, 255).astype(np.uint8)
-cv2.imwrite('l_map_16bit.png', l_vis)
+for iz = 1:nz
+    z = z_list(iz);
+    [~, ord] = sort(abs(zp(:)' - z));
+    ord = ord(1:min(num_planes, npl));
+    ord = ord(good(ord));                     % 丢掉样本不足的平面
+    if numel(ord) < 2
+        meta.gamax(iz) = Inf;
+        continue;
+    end
 
-# 2. 带符号差异图 (16位差值映射到 0~255)
-diff = pred.astype(np.float64) - gt.astype(np.float64)
-# 将差异拉伸到 0~255，128 为 0 差异
-diff_vis = np.clip(diff / 256 + 128, 0, 255).astype(np.uint8)
-cv2.imwrite('signed_diff_16bit.png', diff_vis)
+    zk = zp(ord)';
+    Ss = Splane(ord, :);
+    meta.nplanes(iz) = numel(zk);
+    meta.extrap(iz)  = (z < min(zp)) || (z > max(zp));
+
+    if (meta.extrap(iz) && strcmpi(z_extrap, 'linear')) || numel(zk) < 3
+        % 线性（外插安全模式 / 平面不足 3 层）
+        if numel(zk) == 1
+            gg = 1;  s = Ss;
+        else
+            t  = (z - zk(1)) / max(zk(2) - zk(1), eps);
+            gg = [1-t, t];
+            s  = gg(1) * Ss(1,:) + gg(2) * Ss(2,:);
+        end
+        meta.gamax(iz) = max(abs(gg));
+    else
+        % 二次（与 predict_psf 一致）
+        hh = max(max(zk) - min(zk), 1e-6) / 2;
+        t  = (zk - z) / hh;
+        if numel(zk) >= 3
+            Z = [ones(numel(zk),1), t, t.^2];
+            e1 = [1; 0; 0];
+        else
+            Z = [ones(numel(zk),1), t];
+            e1 = [1; 0];
+        end
+        g  = (Z * ((Z'*Z) \ e1))';            % 1 x n
+        s  = g * Ss;                          % 1 x P
+        meta.gamax(iz) = max(abs(g));
+    end
+
+    % 反变换 + 归一化 + 成形
+    p = double(model.mu) + double(s) * double(model.coeff)';
+    p = max(p, 0);
+    if sum(p) > 0
+        p = p / sum(p);
+    end
+    psf_stack(:, :, iz) = single(reshape(p, psz, psz));
+    meta.ok(iz) = true;
+end
+
+%% ==================== 结果与检查 ====================
+bad = ~meta.ok | meta.gamax > 10;
+if any(bad)
+    fprintf(2, '注意: %d 个深度出现 |γ|>10 或平面不足（外插放大），这些光斑不可信。\n', sum(bad));
+    fprintf(2, '      首个异常深度 z = %.2f, |γ|max = %.1f\n', ...
+        z_list(find(bad,1)), meta.gamax(find(bad,1)));
+end
+
+fprintf('\n深度(m)   |γ|max   光斑峰值   光斑质心x,y\n');
+show = unique(round(linspace(1, nz, min(nz,8))));
+for iz = show
+    im = double(psf_stack(:,:,iz));
+    [mx, k] = max(im(:));
+    [r, c] = ind2sub([psz psz], k);
+    fprintf('%7.2f  %8.1f   %8.4f   (%.1f, %.1f)\n', ...
+        z_list(iz), meta.gamax(iz), mx, c, r);
+end
+
+% 每个光斑的总能量（应为 1）
+en = squeeze(sum(sum(double(psf_stack), 1), 2));
+fprintf('\n能量检查: min %.6f, max %.6f（应恒为 1）\n', min(en), max(en));
+
+if ~isempty(save_file)
+    save(save_file, 'psf_stack', 'z_list', 'meta', 'x', 'y', '-v7.3');
+    fprintf('已保存: %s（%d x %d x %d single）\n', save_file, psz, psz, nz);
+end
+
+%% ==================== 多深度拼图 ====================
+if show_montage
+    pick = unique(round(linspace(1, nz, min(nz, 12))));
+    n = numel(pick);  ncol = min(6, n);  nrow = ceil(n / ncol);
+    figure('Name', sprintf('PSF z-stack @ (%.0f, %.0f)', x, y));
+    for i = 1:n
+        subplot(nrow, ncol, i);
+        imagesc(psf_stack(:,:,pick(i)));  axis image off;
+        title(sprintf('z=%.2f', z_list(pick(i))), 'FontSize', 8);
+        if meta.gamax(pick(i)) > 10
+            text(1, 2, '外插', 'Color', 'r', 'FontSize', 8);
+        end
+    end
+    colormap gray;
+end
+
+%% ==================== 局部函数 ====================
+function [s, ok] = plane_score_at(pl, x, y, K)
+% 单个平面在 (x,y) 处的 tricube 加权局部线性截距（与 predict_psf 逐字相同）
+K = min(K, numel(pl.X));
+if K < 3
+    s = zeros(1, 0);  ok = false;  return;
+end
+XY = [double(pl.X(:)), double(pl.Y(:))];
+[idx, d] = knnsearch(XY, [x, y], 'K', K);
+dx  = XY(idx,1) - x;
+dy  = XY(idx,2) - y;
+p   = max(double(pl.pitch), 1);
+A   = [ones(K, 1), dx / p, dy / p];
+w   = (1 - min(d(:) / (2 * p), 1).^3).^3 + 1e-3;
+beta = (A' * (w .* A)) \ (A' * (w .* double(pl.S(idx, :))));
+s  = beta(1, :);
+ok = true;
+end
